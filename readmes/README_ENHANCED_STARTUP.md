@@ -4,7 +4,7 @@ Your `start.sh` script now launches **both services** automatically:
 
 ## 🎯 What It Does
 
-1. **🔥 Starts Torrent-Api-py** (Port 8009) - Aggregates 16+ torrent sites
+1. **🔥 Starts [Torrent-Api-py](https://github.com/Ryuk-me/Torrent-Api-py)** (Port 8009) - Aggregates 16+ torrent sites
 2. **🎬 Starts WatchWithMi** (Port 8000) - Your video streaming app  
 3. **🔄 Handles cleanup** - Stops both services with Ctrl+C
 

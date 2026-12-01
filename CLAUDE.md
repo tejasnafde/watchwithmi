@@ -18,7 +18,7 @@ video, YouTube search. Live at <https://watchwithmi.tn07.dev>.
 - `frontend/` - Next.js 15 App Router, runs as a Node server (`next start`), not
   a static export. Cannot go on a bucket or Cloudflare Pages.
 - `edge/` - Cloudflare Worker that fronts both services on one hostname.
-- `Torrent-Api-py/` (sibling repo) - dead scaffolding. The provider it documents
+- `Torrent-Api-py/` (sibling repo, https://github.com/Ryuk-me/Torrent-Api-py) - dead scaffolding. The provider it documents
   does not exist and its tests are disabled in `pyproject.toml`. Ignore it.
 
 ## Commands

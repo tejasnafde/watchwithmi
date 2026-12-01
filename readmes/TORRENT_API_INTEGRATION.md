@@ -19,7 +19,7 @@ This automatically:
 ### Manual Setup (if needed)
 
 ```bash
-# Already cloned at /Users/tejas/Desktop/Torrent-Api-py
+git clone https://github.com/Ryuk-me/Torrent-Api-py ../Torrent-Api-py
 cd ../Torrent-Api-py
 pip install -r requirements.txt
 python main.py
