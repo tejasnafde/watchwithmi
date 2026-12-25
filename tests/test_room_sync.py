@@ -349,19 +349,69 @@ class TestReconnection:
         assert "sid_alice2" in room2.users
 
     @pytest.mark.asyncio
-    async def test_duplicate_name_replaces_old_session_in_room(self, rm):
-        """When a user reconnects with the same name, the old session is evicted."""
+    async def test_two_people_can_share_a_name(self, rm):
+        """A matching name is not an identity and must not evict anyone."""
         code = rm.create_room("Alice")
-        rm.join_room(code, "sid_alice1", "Alice", is_host=True)
-        # Add another user to prevent the room from being deleted when
-        # the duplicate cleanup removes sid_alice1 (briefly making it empty).
-        rm.join_room(code, "sid_bob", "Bob")
+        rm.join_room(code, "sid_alice1", "Alice", client_id="a" * 32)
+        rm.join_room(code, "sid_alice2", "Alice", client_id="b" * 32)
+        assert set(rm.get_room(code).users) == {"sid_alice1", "sid_alice2"}
 
-        rm.join_room(code, "sid_alice2", "Alice")
+    @pytest.mark.asyncio
+    async def test_solo_refresh_keeps_room_media_and_host(self, handler, rm, mock_sio):
+        """Refreshing alone used to delete the room."""
+        who = {"user_name": "Alice", "client_id": "a" * 32}
+        await handler.handle_create_room("sid_old", {**who, "room_code": "ABC123"})
+        rm.update_media("sid_old", url="https://youtu.be/abc", state="paused", timestamp=90)
+
+        # The new page may connect before the old socket is seen to drop.
+        await handler.handle_join_room("sid_new", {**who, "room_code": "ABC123"})
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            await handler.handle_disconnect("sid_old")
+
+        room = rm.get_room("ABC123")
+        assert list(room.users) == ["sid_new"]
+        assert room.host_id == "sid_new" and room.users["sid_new"].is_host
+        assert room.media.timestamp == 90
+
+    @pytest.mark.asyncio
+    async def test_refresh_keeps_host_with_others_present(self, handler, rm, mock_sio):
+        who = {"user_name": "Alice", "client_id": "a" * 32}
+        await handler.handle_create_room("sid_old", {**who, "room_code": "ABC123"})
+        await handler.handle_join_room("sid_bob", {"room_code": "ABC123", "user_name": "Bob", "client_id": "b" * 32})
+        await handler.handle_join_room("sid_new", {**who, "room_code": "ABC123"})
+        assert rm.get_room("ABC123").host_id == "sid_new"
+
+    @pytest.mark.asyncio
+    async def test_client_id_is_never_sent_to_anyone(self, handler, rm, mock_sio):
+        """Holding a client_id is enough to take that person's seat."""
+        await handler.handle_create_room("sid_a", {"user_name": "Alice", "client_id": "a" * 32, "room_code": "ABC123"})
+        await handler.handle_join_room("sid_b", {"room_code": "ABC123", "user_name": "Bob", "client_id": "b" * 32})
+        assert "a" * 32 not in str(mock_sio.emit.call_args_list)
+        assert "a" * 32 not in str(rm.get_room("ABC123").to_dict())
+
+
+class TestPlaybackPosition:
+    def _playing(self, rm):
+        code = rm.create_room("Alice")
+        rm.join_room(code, "sid_alice", "Alice")
+        rm.update_media("sid_alice", url="https://youtu.be/abc", state="playing", timestamp=10)
         room = rm.get_room(code)
-        assert room is not None
-        assert "sid_alice2" in room.users
-        assert "sid_alice1" not in room.users
+        room.media.updated_at_ts -= 60  # a minute goes by
+        return room
+
+    def test_late_joiner_gets_live_position(self, rm):
+        assert self._playing(rm).media.to_dict()["timestamp"] == pytest.approx(70, abs=1)
+
+    def test_update_without_timestamp_does_not_rewind(self, rm):
+        room = self._playing(rm)
+        room.update_media(title="New title")
+        assert room.media.position() == pytest.approx(70, abs=1)
+
+    def test_paused_room_stands_still(self, rm):
+        room = self._playing(rm)
+        room.update_media(state="paused", timestamp=70)
+        room.media.updated_at_ts -= 600
+        assert room.media.position() == 70
 
 
 # ===================================================================

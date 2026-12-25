@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
 import { Socket } from 'socket.io-client';
 import { createSocket, searchContent, searchYouTube, addMediaSource, fetchYouTubePlaylist, BACKEND_URL } from '@/lib/api';
+import { getClientId } from '@/lib/clientId';
 import { logger } from '@/lib/logger';
+import { expectedPosition } from '@/lib/playbackClock';
 import type {
   User,
   ChatMessage,
@@ -41,9 +43,6 @@ export const useRoom = (roomCode: string, userName: string) => {
   // Use a state for actual room code to avoid dependency cycles
   const [actualRoomCode, setActualRoomCode] = useState(roomCode);
 
-  // Track whether this is the initial connection or a reconnection
-  const hasConnectedRef = useRef(false);
-
   // Pending setTimeouts that clear ephemeral video reactions. Tracking them
   // lets us clearTimeout() on unmount so late callbacks don't setState on
   // a detached hook (bug #2 in docs/polishing/01-critical-bugs.md).
@@ -62,29 +61,15 @@ export const useRoom = (roomCode: string, userName: string) => {
   useEffect(() => {
     if (!roomCode || !userName) return;
 
-    hasConnectedRef.current = false;
-
     console.log('Creating socket connection for room:', roomCode, 'user:', userName);
     const newSocket = createSocket();
     setSocket(newSocket);
 
+    // Runs on the first connection and on every reconnect: a reconnect gets a
+    // new socket id, and client_id tells the server whose seat it is.
     newSocket.on('connect', () => {
-      if (!hasConnectedRef.current) {
-        // First connection: join the room
-        console.log('Socket connected, joining room...');
-        hasConnectedRef.current = true;
-        newSocket.emit('join_room', { room_code: roomCode, user_name: userName });
-      } else {
-        // Reconnection: backend should still have session within 30s grace period
-        console.log('Socket reconnected, relying on backend session');
-      }
+      newSocket.emit('join_room', { room_code: roomCode, user_name: userName, client_id: getClientId() });
       setConnected(true);
-    });
-
-    // Handle reconnection after grace period expired (re-join needed)
-    newSocket.io.on('reconnect', () => {
-      console.log('Socket.IO reconnect event, re-joining room...');
-      newSocket.emit('join_room', { room_code: roomCode, user_name: userName });
     });
 
     newSocket.on('disconnect', () => {
@@ -100,7 +85,7 @@ export const useRoom = (roomCode: string, userName: string) => {
       // If room not found, try to create it (but only once)
       if (errorMsg === 'Room not found') {
         console.log('Room not found, creating new room:', roomCode);
-        newSocket.emit('create_room', { user_name: userName, room_code: roomCode });
+        newSocket.emit('create_room', { user_name: userName, room_code: roomCode, client_id: getClientId() });
       } else if (errorMsg) {
         setRoomError(errorMsg);
       }
@@ -204,6 +189,7 @@ export const useRoom = (roomCode: string, userName: string) => {
           type: m.type || 'youtube',
           state: m.state || 'paused',
           timestamp: m.timestamp || 0,
+          receivedAt: Date.now(),
           loading: false,
           title: m.title || '',
           is_playlist: !!m.is_playlist,
@@ -251,6 +237,7 @@ export const useRoom = (roomCode: string, userName: string) => {
         type: data.type,
         state: 'paused',
         timestamp: 0,
+        receivedAt: Date.now(),
         loading: data.type === 'media',
         title: data.title || '',
         is_playlist: !!data.is_playlist,
@@ -279,7 +266,8 @@ export const useRoom = (roomCode: string, userName: string) => {
       setCurrentMedia(prev => ({
         ...prev,
         state: data.action === 'play' ? 'playing' : (data.action === 'pause' ? 'paused' : prev.state),
-        timestamp: data.timestamp !== undefined ? data.timestamp : prev.timestamp,
+        timestamp: data.timestamp !== undefined ? data.timestamp : expectedPosition(prev),
+        receivedAt: Date.now(),
         url: data.url || prev.url,
         type: data.type || prev.type,
         title: data.title || prev.title,
@@ -292,7 +280,8 @@ export const useRoom = (roomCode: string, userName: string) => {
       setCurrentMedia(prev => ({
         ...prev,
         state: 'playing',
-        timestamp: data.timestamp !== undefined ? data.timestamp : prev.timestamp,
+        timestamp: data.timestamp !== undefined ? data.timestamp : expectedPosition(prev),
+        receivedAt: Date.now(),
       }));
     });
 
@@ -302,7 +291,8 @@ export const useRoom = (roomCode: string, userName: string) => {
       setCurrentMedia(prev => ({
         ...prev,
         state: 'paused',
-        timestamp: data.timestamp !== undefined ? data.timestamp : prev.timestamp,
+        timestamp: data.timestamp !== undefined ? data.timestamp : expectedPosition(prev),
+        receivedAt: Date.now(),
       }));
     });
 
@@ -312,6 +302,7 @@ export const useRoom = (roomCode: string, userName: string) => {
       setCurrentMedia(prev => ({
         ...prev,
         timestamp: data.timestamp,
+        receivedAt: Date.now(),
       }));
     });
 

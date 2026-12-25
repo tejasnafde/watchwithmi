@@ -40,8 +40,9 @@ class RoomManager:
         """Get a room by its code."""
         return self._rooms.get(room_code.upper())
 
-    def join_room(self, room_code: str, user_id: str, user_name: str, is_host: bool = False) -> bool:
-        """Add a user to a room."""
+    def join_room(self, room_code: str, user_id: str, user_name: str,
+                  is_host: bool = False, client_id: Optional[str] = None) -> bool:
+        """Add a user to a room, or give a returning client its seat back."""
         room_code = room_code.upper()
         room = self.get_room(room_code)
 
@@ -49,27 +50,29 @@ class RoomManager:
             logger.warning(f" Attempted to join non-existent room {room_code}")
             return False
 
-        if room.user_count >= MAX_USERS_PER_ROOM:
+        session = {'room_code': room_code, 'user_name': user_name}
+
+        old_id = room.resume_user(client_id, user_id) if client_id else None
+        if old_id:
+            room.users[user_id].name = user_name
+            if old_id != user_id:
+                self._user_sessions.pop(old_id, None)
+            self._user_sessions[user_id] = session
+            logger.info(f"{user_name} resumed their seat in {room_code} ({old_id} -> {user_id})")
+            return True
+
+        if user_id not in room.users and room.user_count >= MAX_USERS_PER_ROOM:
             logger.warning(f" Room {room_code} is full ({MAX_USERS_PER_ROOM} users)")
             return False
 
-        # Remove any existing sessions for the same user name to prevent duplicates
-        existing_user_ids = []
-        for existing_user_id, existing_user in room.users.items():
-            if existing_user.name == user_name and existing_user_id != user_id:
-                existing_user_ids.append(existing_user_id)
-
-        # Remove duplicate users
-        for existing_user_id in existing_user_ids:
-            logger.info(f"Removing duplicate session for {user_name} (old SID: {existing_user_id}, new SID: {user_id})")
-            self.leave_room(room_code, existing_user_id)
-
+        # Names are not identities: two people may share one, so a matching
+        # name never evicts anyone. A dropped socket without a client_id is
+        # removed by the disconnect grace period.
         success = room.add_user(user_id, user_name, is_host)
         if success:
-            self._user_sessions[user_id] = {
-                'room_code': room_code,
-                'user_name': user_name
-            }
+            if client_id:
+                room.client_ids[client_id] = user_id
+            self._user_sessions[user_id] = session
             logger.debug(f"User session updated for {user_id} in {room_code}")
 
         return success

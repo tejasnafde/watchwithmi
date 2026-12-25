@@ -480,7 +480,8 @@ class TestDisconnectReconnect:
     async def test_reconnect_within_grace_period_no_user_left(self, handler, rm, mock_sio, populated_room):
         """User disconnects and reconnects within grace -> no user_left emitted (session preserved)."""
         # Simulate reconnect by adding a new session for Bob before disconnect fires
-        rm.join_room(populated_room, "sid_bob_new", "Bob")
+        rm.get_room(populated_room).client_ids["bob-private-client-id"] = "sid_bob"
+        rm.join_room(populated_room, "sid_bob_new", "Bob", client_id="bob-private-client-id")
         mock_sio.emit.reset_mock()
         with patch("asyncio.sleep", new_callable=AsyncMock):
             await handler.handle_disconnect("sid_bob")

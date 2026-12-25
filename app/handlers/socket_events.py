@@ -6,7 +6,7 @@ import html
 import logging
 import os
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import socketio
 
 from ..config import MAX_USER_NAME_LENGTH
@@ -79,6 +79,12 @@ _MAGNET_BTIH_RE = re.compile(
     r'(?:&[^#]*)?$',            # optional trailing params
     re.IGNORECASE,
 )
+
+
+def _client_id(data: Dict[str, Any]) -> Optional[str]:
+    """The caller's private per-tab id, or None if missing or malformed."""
+    value = data.get('client_id')
+    return value if isinstance(value, str) and 16 <= len(value) <= 64 else None
 
 
 def _is_valid_magnet_url(s: Any) -> bool:
@@ -239,38 +245,24 @@ class SocketEventHandler:
                 import asyncio
                 await asyncio.sleep(30)  # Increased from 3 to 30 seconds
 
-                # Check if user has reconnected with a different session
+                # A client that came back already moved its seat to its new sid
+                # (RoomManager.join_room), so a sid still here has really left.
                 room = self.room_manager.get_room(room_code)
                 if room and sid in room.users:
-                    # Check if there's another active session for the same user
-                    has_other_session = False
-                    for other_sid, other_user in room.users.items():
-                        if other_sid != sid and other_user.name == user_name:
-                            has_other_session = True
-                            break
+                    new_host_id = self.room_manager.leave_room(room_code, sid)
 
-                    # Only remove if user hasn't reconnected with different session
-                    if not has_other_session:
-                        new_host_id = self.room_manager.leave_room(room_code, sid)
+                    await self.sio.emit('user_left', {
+                        'user_id': sid,
+                        'user_name': user_name,
+                        'new_host': new_host_id
+                    }, room=room_code)
 
-                        # Notify room about user leaving
-                        await self.sio.emit('user_left', {
-                            'user_id': sid,
-                            'user_name': user_name,
-                            'new_host': new_host_id
+                    updated_room = self.room_manager.get_room(room_code)
+                    if updated_room:
+                        await self.sio.emit('users_updated', {
+                            'users': {uid: user.to_dict() for uid, user in updated_room.users.items()},
+                            'host': updated_room.host_id
                         }, room=room_code)
-
-                        # Update user list for room
-                        updated_room = self.room_manager.get_room(room_code)
-                        if updated_room:
-                            await self.sio.emit('users_updated', {
-                                'users': {uid: user.to_dict() for uid, user in updated_room.users.items()},
-                                'host': updated_room.host_id
-                            }, room=room_code)
-                    else:
-                        # Just remove the session without notifications since user is still present
-                        logger.info(f"User {user_name} has active session, cleaning up old session {sid}")
-                        self.room_manager.leave_room(room_code, sid)
         except Exception as e:
             logger.error(f"Error handling disconnect for {sid}: {e}")
 
@@ -278,6 +270,7 @@ class SocketEventHandler:
         """Handle room creation."""
         user_name = data.get('user_name', '').strip()
         requested_code = data.get('room_code', '').strip().upper()
+        client_id = _client_id(data)
 
         if not user_name:
             await self.sio.emit('error', {'message': 'Name is required'}, room=sid)
@@ -310,7 +303,7 @@ class SocketEventHandler:
                 return
 
             # Join as host
-            success = self.room_manager.join_room(room_code, sid, user_name, True)
+            success = self.room_manager.join_room(room_code, sid, user_name, True, client_id)
 
             if success:
                 logger.debug(f" User {sid} entered Socket.IO room {room_code}")
@@ -343,6 +336,7 @@ class SocketEventHandler:
         """Handle user joining a room."""
         room_code = data.get('room_code', '').strip().upper()
         user_name = data.get('user_name', '').strip()
+        client_id = _client_id(data)
 
         if not room_code or not user_name:
             await self.sio.emit('error', {'message': 'Room code and name are required'}, room=sid)
@@ -366,19 +360,10 @@ class SocketEventHandler:
                 await self.sio.emit('error', {'message': 'Room not found'}, room=sid)
                 return
 
-            # Check if this user is reconnecting by matching their previous session ID.
-            # We don't match by username because names aren't unique -- two different
-            # people could share the same display name.
-            existing_user = None
-            was_existing_host = False
-            previous_session = self.room_manager.get_user_session(sid)
-            previous_sid = previous_session.get('previous_sid') if previous_session else None
-            if previous_sid and previous_sid in room.users:
-                existing_user = room.users[previous_sid]
-                was_existing_host = existing_user.is_host
-            elif sid in room.users:
-                existing_user = room.users[sid]
-                was_existing_host = existing_user.is_host
+            # A returning client is matched by its private client_id, never by
+            # name: two people can share a display name.
+            existing_user = room.users.get(room.client_ids.get(client_id, sid))
+            was_existing_host = bool(existing_user and existing_user.is_host)
 
             # Determine if user should be host
             # Case 1: Empty room - first user becomes host
@@ -399,7 +384,7 @@ class SocketEventHandler:
                 return
 
             logger.info(f"Adding user {user_name} to room {room_code} (as host: {is_host})")
-            success = self.room_manager.join_room(room_code, sid, user_name, is_host)
+            success = self.room_manager.join_room(room_code, sid, user_name, is_host, client_id)
 
             if success:
                 # Log host assignment details after join
@@ -528,7 +513,7 @@ class SocketEventHandler:
             user_name = session.get('user_name', 'Unknown')
 
             if action == 'play':
-                timestamp = data.get('timestamp', room.media.timestamp)
+                timestamp = data.get('timestamp', room.media.position())
 
                 # Guard against buffer glitch: timestamp 0 when room is well past the start
                 if timestamp == 0 and room.media.timestamp > 30:
@@ -549,7 +534,7 @@ class SocketEventHandler:
                     self.analytics.track("qualified_playback_reached", "room")
 
             elif action == 'pause':
-                timestamp = data.get('timestamp', room.media.timestamp)
+                timestamp = data.get('timestamp', room.media.position())
 
                 # Guard against buffer glitch: timestamp 0 when room is well past the start
                 if timestamp == 0 and room.media.timestamp > 30:

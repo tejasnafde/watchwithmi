@@ -676,7 +676,7 @@ class TestConcurrentMediaEvents:
         payload = joined_calls[0][0][1]
         assert payload["media"]["url"] == "https://youtube.com/watch?v=abc"
         assert payload["media"]["state"] == "playing"
-        assert payload["media"]["timestamp"] == 42.5
+        assert payload["media"]["timestamp"] == pytest.approx(42.5, abs=1)
 
     @pytest.mark.asyncio
     async def test_host_changes_media_after_granting_control(self, handler, rm, mock_sio, populated_room):

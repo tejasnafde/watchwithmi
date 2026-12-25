@@ -8,6 +8,8 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { Socket } from 'socket.io-client';
 import { loadYouTubeAPI, YT, extractYouTubeVideoId, extractYouTubePlaylistId } from '@/lib/youtube-api';
 import { logger } from '@/lib/logger';
+import { expectedPosition } from '@/lib/playbackClock';
+import type { MediaState } from '@/types';
 
 interface UseYouTubePlayerProps {
     videoUrl: string;
@@ -15,6 +17,8 @@ interface UseYouTubePlayerProps {
     socket: Socket | null;
     shouldPlay: boolean;
     targetTimestamp: number;
+    /** Date.now() when targetTimestamp arrived; changes on every server update. */
+    receivedAt?: number;
 }
 
 interface UseYouTubePlayerReturn {
@@ -37,6 +41,7 @@ export const useYouTubePlayer = ({
     socket,
     shouldPlay,
     targetTimestamp,
+    receivedAt,
 }: UseYouTubePlayerProps): UseYouTubePlayerReturn => {
     const playerContainerRef = useRef<HTMLDivElement>(null);
     const playerRef = useRef<any>(null); // Use any to avoid type issues with method checks
@@ -50,7 +55,11 @@ export const useYouTubePlayer = ({
     // Track if we're currently syncing to avoid feedback loops
     const isSyncingRef = useRef(false);
     const isSeekingRef = useRef(false);
-    const lastSyncTimeRef = useRef(0);
+
+    // Latest room state for callbacks that must not change identity: the player
+    // is rebuilt whenever handleReady changes, so it reads state from here.
+    const roomRef = useRef({ state: 'paused' as MediaState['state'], timestamp: 0, receivedAt });
+    roomRef.current = { state: shouldPlay ? 'playing' : 'paused', timestamp: targetTimestamp, receivedAt };
 
     // Auto-clear timers for isSyncingRef / isSeekingRef. Each auto-clear
     // site cancels its previous pending clear so rapid sync bursts don't
@@ -253,24 +262,25 @@ export const useYouTubePlayer = ({
             // Sync to initial state for all users (host and viewers)
             isSyncingRef.current = true;
 
-            // Seek if targetTimestamp is ahead
-            if (targetTimestamp > 0 && typeof player.seekTo === 'function') {
-                logger.info('Seeking to initial timestamp', { targetTimestamp });
-                player.seekTo(targetTimestamp, true);
+            const target = expectedPosition(roomRef.current);
+            if (target > 0 && typeof player.seekTo === 'function') {
+                logger.info('Seeking to initial timestamp', { target });
+                player.seekTo(target, true);
             }
 
-            // Force play/pause state explicitly based on shouldPlay
-            if (shouldPlay && typeof player.playVideo === 'function') {
+            // Force play/pause state explicitly
+            const roomPlaying = roomRef.current.state === 'playing';
+            if (roomPlaying && typeof player.playVideo === 'function') {
                 logger.info('Auto-playing video on ready');
                 player.playVideo();
-            } else if (!shouldPlay && typeof player.pauseVideo === 'function') {
+            } else if (!roomPlaying && typeof player.pauseVideo === 'function') {
                 logger.info('Keeping video paused on ready');
                 player.pauseVideo();
             }
 
             scheduleSyncingClear(1000);
         }
-    }, [shouldPlay, targetTimestamp, scheduleSyncingClear]);
+    }, [scheduleSyncingClear]);
 
     // Initialize YouTube player
     useEffect(() => {
@@ -340,9 +350,15 @@ export const useYouTubePlayer = ({
         };
     }, [videoId, playlistId, isHost, handleReady, handleStateChange, handleError]);
 
-    // Sync playback state for viewers
+    // A viewer's player that stops or starts by itself, or that was buffering
+    // when the room changed, is put back in line. For someone with control, a local play/pause is a command still on its way to
+    // the server, so only server updates (receivedAt) may move their player.
+    const viewerIsPlaying = isHost ? null : isPlaying;
+    const viewerIsBuffering = isHost ? null : buffering;
+
+    // Follow the room's play state and position
     useEffect(() => {
-        if (isHost || !isReady) {
+        if (!isReady) {
             return;
         }
 
@@ -377,7 +393,8 @@ export const useYouTubePlayer = ({
             // and the player is already paused (no point seeking a paused video unless
             // the timestamp jumped significantly, e.g., host seeked while paused)
             const currentPlayerTime = callPlayerMethod('getCurrentTime') || 0;
-            const drift = Math.abs(currentPlayerTime - targetTimestamp);
+            const target = expectedPosition(roomRef.current);
+            const drift = Math.abs(currentPlayerTime - target);
 
             if (drift > SYNC_THRESHOLD) {
                 // When paused: only seek if drift is very large (host explicitly seeked)
@@ -386,13 +403,13 @@ export const useYouTubePlayer = ({
                 if (drift > seekThreshold) {
                     logger.debug('Syncing YouTube player position', {
                         currentTime: currentPlayerTime,
-                        targetTime: targetTimestamp,
+                        targetTime: target,
                         drift,
                         shouldPlay,
                     });
                     isSyncingRef.current = true;
                     isSeekingRef.current = true;
-                    callPlayerMethod('seekTo', targetTimestamp, true);
+                    callPlayerMethod('seekTo', target, true);
                     scheduleSyncingClear(1000);
                     scheduleSeekingClear(1000);
                 }
@@ -401,11 +418,12 @@ export const useYouTubePlayer = ({
 
         return () => clearTimeout(syncTimer);
     }, [
-        isHost,
         isReady,
         shouldPlay,
         targetTimestamp,
-        isPlaying,
+        receivedAt,
+        viewerIsPlaying,
+        viewerIsBuffering,
         callPlayerMethod,
         scheduleSyncingClear,
         scheduleSeekingClear,
@@ -458,8 +476,7 @@ export const useYouTubePlayer = ({
             const playerCurrentTime = callPlayerMethod('getCurrentTime');
             if (playerCurrentTime === null || playerCurrentTime === undefined) return;
 
-            const timeSinceLastSync = (Date.now() - lastSyncTimeRef.current) / 1000;
-            const expectedTime = targetTimestamp + timeSinceLastSync;
+            const expectedTime = expectedPosition(roomRef.current);
             const drift = Math.abs(playerCurrentTime - expectedTime);
 
             if (drift > SYNC_THRESHOLD) {
@@ -483,16 +500,10 @@ export const useYouTubePlayer = ({
         isReady,
         isPlaying,
         shouldPlay,
-        targetTimestamp,
         callPlayerMethod,
         scheduleSyncingClear,
         scheduleSeekingClear,
     ]);
-
-    // Update last sync time when target changes
-    useEffect(() => {
-        lastSyncTimeRef.current = Date.now();
-    }, [targetTimestamp]);
 
     return {
         playerContainerRef,
