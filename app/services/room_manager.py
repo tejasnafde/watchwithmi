@@ -2,20 +2,38 @@
 Room management service for WatchWithMi.
 """
 
+import asyncio
+import json
 import logging
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 import time
 import uuid
 from ..models.room import Room, QueueItem, generate_room_code
+from .room_store import (
+    SAVED_ROOM_TTL_SECONDS,
+    StoreConflict,
+    StoreUnavailable,
+    is_storable_code,
+)
 from ..config import MAX_USERS_PER_ROOM, ROOM_CODE_LENGTH
 
 logger = logging.getLogger("watchwithmi.services.room_manager")
 
+SAVE_HEARTBEAT_SECONDS = 60
+
 class RoomManager:
     """Manages all room operations and state."""
 
-    def __init__(self):
+    def __init__(self, store=None):
         self._rooms: Dict[str, Room] = {}
+        # Optional RoomStore. Without one, rooms live only in memory.
+        self._store = store
+        self._last_saved: Dict[str, Tuple[str, float]] = {}  # code -> (json, when)
+        self._closing: Dict[str, Dict] = {}  # emptied rooms not saved yet
+        self._versions: Dict[str, Optional[str]] = {}  # stored version we last saw
+        self._unsaved: Set[str] = set()  # rooms we must not write
+        self._owner = uuid.uuid4().hex
+        self._load_lock = asyncio.Lock()
         self._user_sessions: Dict[str, Dict] = {}
         logger.info("RoomManager initialized")
 
@@ -32,6 +50,7 @@ class RoomManager:
 
         room = Room(room_code)
         self._rooms[room_code] = room
+        self._closing.pop(room_code, None)
 
         logger.info(f"Created room {room_code} for host {host_name}")
         return room_code
@@ -72,6 +91,7 @@ class RoomManager:
         if success:
             if client_id:
                 room.client_ids[client_id] = user_id
+                room.claim_saved_role(client_id, user_id)
             self._user_sessions[user_id] = session
             logger.debug(f"User session updated for {user_id} in {room_code}")
 
@@ -82,6 +102,13 @@ class RoomManager:
         room = self.get_room(room_code)
         if not room:
             return None
+
+        if self._store and room_code.upper() not in self._unsaved and set(room.users) == {user_id}:
+            # Last one out. Save now, while we still know who was host, and
+            # stop playback where it was when they left, not after the grace period.
+            left_at = (self.get_user_session(user_id) or {}).get('left_at')
+            room.update_media(state='paused', timestamp=room.media.position(left_at))
+            self._closing[room_code.upper()] = {**room.snapshot(), 'saved_at': time.time()}
 
         new_host_id = room.remove_user(user_id)
 
@@ -96,6 +123,126 @@ class RoomManager:
                 logger.info(f" Cleaned up empty room {room_code}")
 
         return new_host_id
+
+    async def load_room(self, room_code: str) -> Optional[Room]:
+        """Get a room from memory, or bring it back from the store. Raises
+        StoreUnavailable if a saved room might exist but cannot be read."""
+        room_code = room_code.upper()
+        if self.get_room(room_code) or not self._store or not is_storable_code(room_code):
+            return self.get_room(room_code)
+
+        # ponytail: one lock for all rooms, so a slow read delays other loads by
+        # a few seconds. Lock per code if that is ever noticeable.
+        async with self._load_lock:
+            room = self.get_room(room_code)
+            if room:
+                return room
+            data = self._closing.get(room_code)
+            if not data:
+                data = await self._claim(room_code)
+            if self.get_room(room_code) or not data:
+                return self.get_room(room_code)
+            try:
+                room = Room.restore(room_code, data)
+            except Exception as e:
+                logger.error(f"Saved room {room_code} is unreadable, starting fresh: {e}")
+                return None
+            self._rooms[room_code] = room
+            self._closing.pop(room_code, None)
+            logger.info(f"Restored saved room {room_code}")
+            return room
+
+    async def _claim(self, code: str) -> Optional[Dict]:
+        """Read a saved room and take over saving it. During a deploy the old
+        process may still hold it; our write makes its next save conflict."""
+        for _ in range(3):
+            data, version = await self._store.get(code)
+            self._unsaved.discard(code)
+            self._versions[code] = version
+            if not data or time.time() - data.get('saved_at', 0) > SAVED_ROOM_TTL_SECONDS:
+                return None
+            try:
+                self._versions[code] = await self._store.put(code, {**data, 'owner': self._owner}, version)
+                return data
+            except StoreConflict:
+                continue
+            except Exception as e:
+                raise StoreUnavailable(str(e)) from e
+        raise StoreUnavailable(f"{code} kept changing")
+
+    def keep_unsaved(self, room_code: str) -> None:
+        """Keep a room in memory only, so it cannot replace a saved one that we
+        failed to read."""
+        self._unsaved.add(room_code.upper())
+
+    def discard_if_empty(self, room_code: str) -> None:
+        """Drop a room that was restored for someone who then went away."""
+        room = self.get_room(room_code)
+        if room and room.is_empty:
+            del self._rooms[room_code.upper()]
+
+    async def save_rooms(self) -> int:
+        """Save rooms that changed, plus a heartbeat for the rest. Returns how
+        many were written. A failed write is retried on the next call."""
+        if not self._store:
+            return 0
+
+        written = 0
+        codes = [c for c, room in self._rooms.items() if not room.is_empty] + list(self._closing)
+        for code in codes:
+            if code in self._unsaved or not is_storable_code(code):
+                self._closing.pop(code, None)
+                continue
+            try:
+                written += await self._save(code)
+            except Exception as e:  # one bad room must not stop the others
+                logger.error(f"Could not save room {code}: {e}")
+        return written
+
+    async def _save(self, code: str) -> bool:
+        room, closing = self.get_room(code), self._closing.get(code)
+        if room and not room.is_empty:
+            data = room.snapshot()
+        elif closing:
+            data = closing
+        else:
+            return False
+
+        now = time.time()
+        body = json.dumps(data, sort_keys=True)
+        last_body, last_time = self._last_saved.get(code, ("", 0.0))
+        if data is not closing and body == last_body and now - last_time < SAVE_HEARTBEAT_SECONDS:
+            return False
+
+        try:
+            version = await self._store.put(
+                code, {'saved_at': now, **data, 'owner': self._owner}, self._versions.get(code))
+        except StoreConflict:
+            # Either our own write landed but its reply was lost, or a newer
+            # process has the room now and ours is the stale copy.
+            saved, version = await self._store.get(code)
+            if saved and saved.get('owner') == self._owner:
+                self._versions[code] = version
+            else:
+                logger.warning(f"Room {code} is held by another process, no longer saving it")
+                self._unsaved.add(code)
+                self._closing.pop(code, None)
+            return False
+
+        self._versions[code] = version
+        self._last_saved[code] = (body, now)
+        if closing and self._closing.get(code) is closing:
+            del self._closing[code]
+            if not self.get_room(code):
+                self._last_saved.pop(code, None)
+                self._versions.pop(code, None)
+        return True
+
+    def mark_away(self, user_id: str) -> None:
+        """Note when a socket dropped; the user is removed after a grace period."""
+        session = self.get_user_session(user_id)
+        if session:
+            session['left_at'] = time.time()
 
     def get_user_session(self, user_id: str) -> Optional[Dict]:
         """Get user session data."""

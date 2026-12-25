@@ -65,6 +65,9 @@ export const useRoom = (roomCode: string, userName: string) => {
     const newSocket = createSocket();
     setSocket(newSocket);
 
+    let unavailableRetries = 0;
+    let joinRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
     // Runs on the first connection and on every reconnect: a reconnect gets a
     // new socket id, and client_id tells the server whose seat it is.
     newSocket.on('connect', () => {
@@ -82,9 +85,15 @@ export const useRoom = (roomCode: string, userName: string) => {
 
       const errorMsg = error?.message || error?.detail || '';
 
-      // If room not found, try to create it (but only once)
-      if (errorMsg === 'Room not found') {
-        console.log('Room not found, creating new room:', roomCode);
+      if (errorMsg === 'Room temporarily unavailable' && unavailableRetries < 3) {
+        // The room may be saved but unreadable right now. Try again before
+        // starting a fresh one.
+        unavailableRetries += 1;
+        joinRetryTimer = setTimeout(() => {
+          newSocket.emit('join_room', { room_code: roomCode, user_name: userName, client_id: getClientId() });
+        }, 2000);
+      } else if (errorMsg === 'Room not found' || errorMsg === 'Room temporarily unavailable') {
+        console.log('Creating room:', roomCode);
         newSocket.emit('create_room', { user_name: userName, room_code: roomCode, client_id: getClientId() });
       } else if (errorMsg) {
         setRoomError(errorMsg);
@@ -122,6 +131,7 @@ export const useRoom = (roomCode: string, userName: string) => {
 
     const handleRoomData = (data: any) => {
       console.log(' Successfully joined/created room:', data);
+      unavailableRetries = 0;
 
       // Update the actual room code (important for correct sharing)
       if (data.room_code) {
@@ -382,6 +392,7 @@ export const useRoom = (roomCode: string, userName: string) => {
       newSocket.off('disconnect');
       newSocket.off('error');
       newSocket.off('connect_error');
+      clearTimeout(joinRetryTimer);
       newSocket.off('users_updated');
       newSocket.off('room_joined');
       newSocket.off('room_created');

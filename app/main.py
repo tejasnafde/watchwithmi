@@ -21,6 +21,7 @@ from .config import (
     APP_NAME,
     MEDIA_BRIDGE_ENABLED,
     MEDIA_BRIDGE_WIP_MESSAGE,
+    ROOM_STORE_PROJECT,
     SOCKETIO_CORS_ALLOWED_ORIGINS,
     VERSION,
     setup_logging,
@@ -32,6 +33,7 @@ from .config import (
 # are unset or at their insecure defaults. See 05-security.md #5.5 / #5.6.
 validate_production_config()
 from .services.room_manager import RoomManager
+from .services.room_store import RoomStore
 from .handlers.socket_events import SocketEventHandler
 from .services.p2p_search import ContentSearchService  # New robust P2P search
 from .services.youtube_search import YouTubeSearchService
@@ -89,11 +91,25 @@ async def _orphaned_session_sweep_loop():
             logger.error(f"Orphaned-session sweep crashed: {e}")
 
 
+ROOM_SAVE_INTERVAL_SECONDS = 5
+
+
+async def _room_save_loop():
+    """Save changed rooms every few seconds, so a crash loses very little."""
+    import asyncio
+    while True:
+        await asyncio.sleep(ROOM_SAVE_INTERVAL_SECONDS)
+        try:
+            await room_manager.save_rooms()
+        except Exception as e:  # never let the loop die silently
+            logger.error(f"Room save crashed: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
     global room_manager, socket_handler, content_search, youtube_search
-    room_manager = RoomManager()
+    room_manager = RoomManager(RoomStore(ROOM_STORE_PROJECT) if ROOM_STORE_PROJECT else None)
     socket_handler = SocketEventHandler(sio, room_manager)
     content_search = ContentSearchService()
     youtube_search = YouTubeSearchService()
@@ -105,6 +121,7 @@ async def lifespan(app: FastAPI):
 
     import asyncio
     sweep_task = asyncio.create_task(_orphaned_session_sweep_loop())
+    save_task = asyncio.create_task(_room_save_loop())
 
     try:
         yield
@@ -118,7 +135,9 @@ async def lifespan(app: FastAPI):
         except (asyncio.CancelledError, Exception):
             pass
 
+        save_task.cancel()
         if room_manager:
+            await room_manager.save_rooms()
             cleaned = room_manager.cleanup_empty_rooms()
             if cleaned > 0:
                 logger.info(f" Cleaned up {cleaned} empty rooms")

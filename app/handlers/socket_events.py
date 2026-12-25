@@ -3,6 +3,7 @@ Socket.IO event handlers for WatchWithMi.
 """
 
 import html
+import math
 import logging
 import os
 import re
@@ -11,6 +12,7 @@ import socketio
 
 from ..config import MAX_USER_NAME_LENGTH
 from ..services.product_analytics import product_analytics
+from ..services.room_store import StoreUnavailable
 from .rate_limit import (
     DEFAULT_MAX_EVENTS_PER_WINDOW,
     DEFAULT_WINDOW_SECONDS,
@@ -79,6 +81,21 @@ _MAGNET_BTIH_RE = re.compile(
     r'(?:&[^#]*)?$',            # optional trailing params
     re.IGNORECASE,
 )
+
+
+# frontend/src/hooks/useRoom.ts retries on this exact text.
+ROOM_UNAVAILABLE_MESSAGE = 'Room temporarily unavailable'
+
+
+def _timestamp(data: Dict[str, Any], default: float) -> float:
+    """The playback position in a request, or `default` if it is not a number."""
+    value = data.get('timestamp', default)
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return value if ok else default
+
+
+def _title(value: Any) -> str:
+    return value[:500] if isinstance(value, str) else ''
 
 
 def _client_id(data: Dict[str, Any]) -> Optional[str]:
@@ -240,6 +257,8 @@ class SocketEventHandler:
                 room_code = session['room_code']
                 user_name = session.get('user_name')
 
+                self.room_manager.mark_away(sid)
+
                 # Add a longer delay to allow for page transitions and reconnections
                 # This prevents immediate cleanup when user navigates between pages or refreshes
                 import asyncio
@@ -290,6 +309,17 @@ class SocketEventHandler:
         user_name = html.escape(user_name)
 
         try:
+            if requested_code:
+                try:
+                    if await self.room_manager.load_room(requested_code):
+                        # It exists after all: two people opened a new code at
+                        # once, or the first read failed. Join, do not replace.
+                        await self.handle_join_room(sid, data)
+                        return
+                except StoreUnavailable as e:
+                    logger.error(f"Creating {requested_code} without saving it: {e}")
+                    self.room_manager.keep_unsaved(requested_code)
+
             # Create room
             room_code = self.room_manager.create_room(user_name, requested_code if requested_code else None)
 
@@ -299,6 +329,7 @@ class SocketEventHandler:
                 await self.sio.enter_room(sid, room_code)
             except Exception as e:
                 logger.error(f"Failed to enter Socket.IO room {room_code}: {e}")
+                self.room_manager.discard_if_empty(room_code)
                 await self.sio.emit('error', {'message': 'Failed to create room'}, room=sid)
                 return
 
@@ -354,8 +385,13 @@ class SocketEventHandler:
         user_name = html.escape(user_name)
 
         try:
-            # Check if room exists
-            room = self.room_manager.get_room(room_code)
+            # In memory, or saved before a restart
+            try:
+                room = await self.room_manager.load_room(room_code)
+            except StoreUnavailable as e:
+                logger.error(f"Could not read saved room {room_code}: {e}")
+                await self.sio.emit('error', {'message': ROOM_UNAVAILABLE_MESSAGE}, room=sid)
+                return
             if not room:
                 await self.sio.emit('error', {'message': 'Room not found'}, room=sid)
                 return
@@ -380,6 +416,7 @@ class SocketEventHandler:
                 await self.sio.enter_room(sid, room_code)
             except Exception as e:
                 logger.error(f"Failed to enter Socket.IO room {room_code}: {e}")
+                self.room_manager.discard_if_empty(room_code)
                 await self.sio.emit('error', {'message': 'Failed to join room'}, room=sid)
                 return
 
@@ -513,7 +550,7 @@ class SocketEventHandler:
             user_name = session.get('user_name', 'Unknown')
 
             if action == 'play':
-                timestamp = data.get('timestamp', room.media.position())
+                timestamp = _timestamp(data, room.media.position())
 
                 # Guard against buffer glitch: timestamp 0 when room is well past the start
                 if timestamp == 0 and room.media.timestamp > 30:
@@ -534,7 +571,7 @@ class SocketEventHandler:
                     self.analytics.track("qualified_playback_reached", "room")
 
             elif action == 'pause':
-                timestamp = data.get('timestamp', room.media.position())
+                timestamp = _timestamp(data, room.media.position())
 
                 # Guard against buffer glitch: timestamp 0 when room is well past the start
                 if timestamp == 0 and room.media.timestamp > 30:
@@ -552,7 +589,7 @@ class SocketEventHandler:
                 }, room=room_code)
 
             elif action == 'seek':
-                timestamp = data.get('timestamp', 0)
+                timestamp = _timestamp(data, room.media.position())
 
                 # Guard against buffer glitch: timestamp 0 when room is well past the start
                 if timestamp == 0 and room.media.timestamp > 30:
@@ -571,7 +608,7 @@ class SocketEventHandler:
             elif action == 'change' or action == 'change_media':
                 media_url = data.get('url', '').strip()
                 media_type = data.get('type', 'youtube')
-                media_title = data.get('title', '')
+                media_title = _title(data.get('title'))
 
                 # Validate media_url scheme + (for magnet) structural btih check.
                 if not _is_allowed_media_url(media_url):
@@ -631,7 +668,7 @@ class SocketEventHandler:
                 current_index = 0
                 first_item = playlist_items[current_index]
                 media_url = (first_item.get('url') or '').strip()
-                media_title = first_item.get('title', '')
+                media_title = _title(first_item.get('title'))
 
                 self.room_manager.update_media(
                     sid,
@@ -689,7 +726,7 @@ class SocketEventHandler:
 
                 selected_item = playlist_items[new_index]
                 media_url = (selected_item.get('url') or '').strip()
-                media_title = selected_item.get('title', '')
+                media_title = _title(selected_item.get('title'))
                 if not media_url:
                     await self.sio.emit('error', {'message': 'Selected playlist item is invalid'}, room=sid)
                     return

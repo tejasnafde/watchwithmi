@@ -132,6 +132,10 @@ def setup_logging():
     return logger
 
 # Room settings
+# Google Cloud project whose Firestore keeps rooms across restarts. Empty means
+# rooms live in memory only (local dev, tests).
+ROOM_STORE_PROJECT = os.getenv("ROOM_STORE_PROJECT", "")
+
 MAX_USERS_PER_ROOM = int(os.getenv("MAX_USERS_PER_ROOM", 50))
 ROOM_CODE_LENGTH = 6
 ROOM_CLEANUP_INTERVAL = 300  # 5 minutes

@@ -5,12 +5,25 @@ Room models and data structures for WatchWithMi.
 import logging
 import time
 from datetime import datetime
-from typing import Dict, Optional, List
-from dataclasses import dataclass, asdict, field
+from typing import Dict, Optional, List, Set
+from dataclasses import dataclass, asdict, field, fields
 import random
 import string
 
 logger = logging.getLogger("watchwithmi.models.room")
+
+# Firestore caps a document at 1 MiB, so only recent chat is saved.
+SAVED_CHAT_MESSAGES = 200
+# A room saves at least once a minute while anyone is in it. If the last save is
+# older than this, nobody was watching, so playback did not move on.
+SAVED_PLAYBACK_MAX_GAP_SECONDS = 180
+
+
+def _from_saved(cls, data: dict):
+    """Build a dataclass from saved data, ignoring fields this version does not
+    know, so a deploy or rollback can still read older and newer rooms."""
+    known = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in known})
 
 @dataclass
 class MediaState:
@@ -30,11 +43,11 @@ class MediaState:
     # is `timestamp` plus the time elapsed since then.
     updated_at_ts: float = field(default_factory=time.time)
 
-    def position(self) -> float:
-        """Where playback is right now."""
+    def position(self, at: Optional[float] = None) -> float:
+        """Where playback is now, or was at epoch time `at`."""
         if self.state != "playing":
             return self.timestamp
-        return self.timestamp + max(0.0, time.time() - self.updated_at_ts)
+        return self.timestamp + max(0.0, (at or time.time()) - self.updated_at_ts)
 
     def to_dict(self) -> dict:
         """Serialize with `timestamp` as the live position, so someone who joins
@@ -115,6 +128,11 @@ class Room:
         # client_id -> sid. Private to each browser tab: whoever holds it can
         # resume that seat, so never put it in to_dict() or a broadcast.
         self.client_ids: Dict[str, str] = {}
+        # Roles from a saved room, waiting for their owners to come back.
+        self.saved_host: Optional[str] = None
+        self.saved_control: Set[str] = set()
+        # Whether the person standing in for saved_host has control of their own.
+        self.stand_in_control = False
         self.media = MediaState()
         self.chat: List[ChatMessage] = []
         self.queue: List[QueueItem] = []
@@ -151,6 +169,7 @@ class Room:
 
             if becomes_host:
                 self.host_id = user_id
+                self.stand_in_control = False
 
             logger.info(
                 f"User {user_name} ({user_id}) joined room {self.room_code} "
@@ -160,6 +179,59 @@ class Room:
         except Exception as e:
             logger.error(f"Failed to add user {user_name} to room {self.room_code}: {e}")
             return False
+
+    def snapshot(self) -> dict:
+        """Everything needed to rebuild the room after a restart. Holds
+        client_ids, so it goes to the room store and never to a browser."""
+        by_sid = {sid: client for client, sid in self.client_ids.items()}
+        control = {
+            by_sid[sid] for sid, u in self.users.items() if sid in by_sid
+            and (self.stand_in_control if self.saved_host and sid == self.host_id else u.can_control)
+        }
+        return {
+            'media': asdict(self.media),
+            'chat': [msg.to_dict() for msg in self.chat[-SAVED_CHAT_MESSAGES:]],
+            'queue': [item.to_dict() for item in self.queue],
+            'created_at': self.created_at,
+            'analytics_activated': self.analytics_activated,
+            'analytics_playback': self.analytics_playback,
+            'host': self.saved_host or by_sid.get(self.host_id),
+            'control': sorted(control | self.saved_control),
+        }
+
+    @classmethod
+    def restore(cls, room_code: str, data: dict) -> "Room":
+        """Rebuild a saved room. It starts empty; people rejoin into it."""
+        room = cls(room_code)
+        room.media = _from_saved(MediaState, data['media'])
+        if room.media.state == 'playing' and time.time() - data['saved_at'] > SAVED_PLAYBACK_MAX_GAP_SECONDS:
+            room.media.timestamp = room.media.position(data['saved_at'])
+            room.media.state = 'paused'
+        room.chat = [_from_saved(ChatMessage, msg) for msg in data.get('chat', [])]
+        room.queue = [_from_saved(QueueItem, item) for item in data.get('queue', [])]
+        room.created_at = data.get('created_at', room.created_at)
+        room.analytics_activated = data.get('analytics_activated', False)
+        room.analytics_playback = data.get('analytics_playback', False)
+        room.saved_host = data.get('host')
+        room.saved_control = set(data.get('control', []))
+        return room
+
+    def claim_saved_role(self, client_id: str, user_id: str) -> None:
+        """Give someone back the role they had before a restart. Until the host
+        returns, whoever came back first is standing in."""
+        if client_id in self.saved_control:
+            self.saved_control.discard(client_id)
+            self.users[user_id].can_control = True
+            if self.host_id == user_id:
+                self.stand_in_control = True
+        if client_id == self.saved_host:
+            self.saved_host = None
+            if self.host_id in self.users and self.host_id != user_id:
+                stand_in = self.users[self.host_id]
+                stand_in.is_host = False
+                stand_in.can_control = self.stand_in_control
+            self.host_id = user_id
+            self.users[user_id].is_host = self.users[user_id].can_control = True
 
     def resume_user(self, client_id: str, new_id: str) -> Optional[str]:
         """Move a returning client's seat (host role, control) to its new
@@ -194,6 +266,7 @@ class Room:
             # Transfer host status to the user who joined earliest
             new_host_id = min(self.users, key=lambda uid: self.users[uid].joined_at_ts)
             self.host_id = new_host_id
+            self.stand_in_control = self.users[new_host_id].can_control
             self.users[new_host_id].is_host = True
             self.users[new_host_id].can_control = True  # New host gets control
             logger.info(f"New host in room {self.room_code}: {self.users[new_host_id].name}")
