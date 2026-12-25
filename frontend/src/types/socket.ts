@@ -64,6 +64,8 @@ export interface MediaState {
     type: MediaType;
     state: MediaPlayState;
     timestamp: number;
+    /** Date.now() when `timestamp` arrived. See lib/playbackClock.ts. */
+    receivedAt?: number;
     loading: boolean;
     title?: string;
     is_playlist?: boolean;
@@ -282,8 +284,8 @@ export interface ServerToClientEvents {
 }
 
 export interface ClientToServerEvents {
-    join_room: (data: { room_code: string; user_name: string }) => void;
-    create_room: (data: { user_name: string; room_code?: string }) => void;
+    join_room: (data: { room_code: string; user_name: string; client_id: string }) => void;
+    create_room: (data: { user_name: string; room_code?: string; client_id: string }) => void;
     send_message: (data: { message: string }) => void;
     media_control: (data: {
         action: MediaAction;

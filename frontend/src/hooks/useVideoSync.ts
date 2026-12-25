@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useCallback } from 'react';
 import { logger } from '@/lib/logger';
+import { expectedPosition } from '@/lib/playbackClock';
 import type { MediaState } from '@/types';
 
 interface UseVideoSyncOptions {
@@ -24,6 +25,14 @@ export const useVideoSync = ({
     onPlayPause,
     onSeek
 }: UseVideoSyncOptions) => {
+    // Where the room is now. Changes identity on every server update, which is
+    // what re-runs the sync effects below.
+    const { state, timestamp, receivedAt } = currentMedia;
+    const roomPosition = useCallback(
+        () => expectedPosition({ state, timestamp, receivedAt }),
+        [state, timestamp, receivedAt]
+    );
+
     // Track if we're updating from socket to prevent feedback loops
     const isUpdatingFromSocket = useRef(false);
     const syncTimeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
@@ -68,12 +77,12 @@ export const useVideoSync = ({
                 video.pause();
 
                 // Sync timestamp when pausing to ensure everyone is at same point
-                const timeDiff = Math.abs(video.currentTime - currentMedia.timestamp);
+                const timeDiff = Math.abs(video.currentTime - roomPosition());
                 if (timeDiff > SYNC_THRESHOLD) {
-                    video.currentTime = currentMedia.timestamp;
+                    video.currentTime = roomPosition();
                     logger.debug('Synced timestamp on pause', {
                         from: video.currentTime,
-                        to: currentMedia.timestamp
+                        to: roomPosition()
                     });
                 }
             }
@@ -86,7 +95,7 @@ export const useVideoSync = ({
                 isUpdatingFromSocket.current = false;
             }, SYNC_DEBOUNCE);
         }
-    }, [currentMedia.state, currentMedia.timestamp, currentMedia.url, videoRef]);
+    }, [currentMedia.state, roomPosition, currentMedia.url, videoRef]);
 
     /**
      * Sync video timestamp (seeking)
@@ -95,7 +104,7 @@ export const useVideoSync = ({
         if (!videoRef.current || !currentMedia.url) return;
 
         const video = videoRef.current;
-        const timeDiff = Math.abs(video.currentTime - currentMedia.timestamp);
+        const timeDiff = Math.abs(video.currentTime - roomPosition());
 
         // Only sync if difference is significant
         if (timeDiff > SYNC_THRESHOLD) {
@@ -106,12 +115,12 @@ export const useVideoSync = ({
             }
 
             isUpdatingFromSocket.current = true;
-            video.currentTime = currentMedia.timestamp;
+            video.currentTime = roomPosition();
             lastSyncTime.current = now;
 
             logger.debug('Synced timestamp', {
                 from: video.currentTime,
-                to: currentMedia.timestamp,
+                to: roomPosition(),
                 diff: timeDiff
             });
 
@@ -122,7 +131,7 @@ export const useVideoSync = ({
                 isUpdatingFromSocket.current = false;
             }, SYNC_DEBOUNCE);
         }
-    }, [currentMedia.timestamp, currentMedia.url, videoRef]);
+    }, [roomPosition, currentMedia.url, videoRef]);
 
     /**
      * Handle video entering buffering state
@@ -244,18 +253,18 @@ export const useVideoSync = ({
         if (canControl || isUpdatingFromSocket.current) return;
 
         const video = videoRef.current;
-        const timeDiff = Math.abs(video.currentTime - currentMedia.timestamp);
+        const timeDiff = Math.abs(video.currentTime - roomPosition());
 
         // If drift is too large, resync
         if (timeDiff > SYNC_THRESHOLD * 2) {
             logger.warn('Video drift detected, resyncing', {
                 currentTime: video.currentTime,
-                expectedTime: currentMedia.timestamp,
+                expectedTime: roomPosition(),
                 diff: timeDiff
             });
             syncTimestamp();
         }
-    }, [currentMedia.timestamp, currentMedia.url, currentMedia.state, canControl, syncTimestamp, videoRef]);
+    }, [roomPosition, currentMedia.url, currentMedia.state, canControl, syncTimestamp, videoRef]);
 
     // Sync play/pause state when it changes
     useEffect(() => {

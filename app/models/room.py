@@ -26,9 +26,23 @@ class MediaState:
     playlist_title: str = ""
     playlist_items: List[dict] = field(default_factory=list)
     current_index: int = 0
+    # Epoch seconds when `timestamp` was true. While playing, the live position
+    # is `timestamp` plus the time elapsed since then.
+    updated_at_ts: float = field(default_factory=time.time)
+
+    def position(self) -> float:
+        """Where playback is right now."""
+        if self.state != "playing":
+            return self.timestamp
+        return self.timestamp + max(0.0, time.time() - self.updated_at_ts)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        """Serialize with `timestamp` as the live position, so someone who joins
+        mid-video starts where the room is, not at the last play/pause/seek."""
+        data = asdict(self)
+        data["timestamp"] = self.position()
+        del data["updated_at_ts"]
+        return data
 
 @dataclass
 class ChatMessage:
@@ -98,6 +112,9 @@ class Room:
         self.room_code = room_code
         self.host_id: Optional[str] = None
         self.users: Dict[str, User] = {}
+        # client_id -> sid. Private to each browser tab: whoever holds it can
+        # resume that seat, so never put it in to_dict() or a broadcast.
+        self.client_ids: Dict[str, str] = {}
         self.media = MediaState()
         self.chat: List[ChatMessage] = []
         self.queue: List[QueueItem] = []
@@ -144,6 +161,22 @@ class Room:
             logger.error(f"Failed to add user {user_name} to room {self.room_code}: {e}")
             return False
 
+    def resume_user(self, client_id: str, new_id: str) -> Optional[str]:
+        """Move a returning client's seat (host role, control) to its new
+        socket. Returns the old sid, or None if the client has no seat here."""
+        old_id = self.client_ids.get(client_id)
+        if old_id not in self.users:
+            return None
+        if old_id != new_id:
+            user = self.users.pop(old_id)
+            # The new page starts with its camera and mic off.
+            user.video_enabled = user.audio_enabled = False
+            self.users[new_id] = user
+            if self.host_id == old_id:
+                self.host_id = new_id
+            self.client_ids[client_id] = new_id
+        return old_id
+
     def remove_user(self, user_id: str) -> Optional[str]:
         """Remove a user from the room. Returns new host ID if host changed."""
         if user_id not in self.users:
@@ -152,6 +185,7 @@ class Room:
         user_name = self.users[user_id].name
         was_host = self.users[user_id].is_host
         del self.users[user_id]
+        self.client_ids = {c: s for c, s in self.client_ids.items() if s != user_id}
 
         logger.info(f"User {user_name} ({user_id}) left room {self.room_code}")
 
@@ -274,6 +308,11 @@ class Room:
                     playlist_id: str = None, playlist_title: str = None,
                     playlist_items: List[dict] = None, current_index: int = None) -> None:
         """Update media state."""
+        # Bank the time played so far, so an update that carries no timestamp
+        # (title, playlist) does not rewind the room.
+        self.media.timestamp = self.media.position()
+        self.media.updated_at_ts = time.time()
+
         if url is not None:
             self.media.url = url
             logger.info(f"Media changed in room {self.room_code}: {url}")

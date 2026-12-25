@@ -236,3 +236,19 @@ describe("useVideoSync - reset-timestamp detection (bug #5)", () => {
         expect(onPlayPause).toHaveBeenCalledWith("play", 0);
     });
 });
+
+describe("useVideoSync - long playback", () => {
+    it("does not pull a viewer back to where playback last started", () => {
+        const video = makeFakeVideo({ currentTime: 70, paused: false });
+        const { result } = renderHook(() => useTestHarness({
+            video,
+            currentMedia: makeMedia({ timestamp: 10, receivedAt: Date.now() - 60_000 }),
+            canControl: false,
+            onPlayPause: vi.fn(),
+            onSeek: vi.fn(),
+        }));
+        settleMountEffects();
+        act(() => result.current.handleTimeUpdate());
+        expect(video.currentTime).toBe(70);
+    });
+});

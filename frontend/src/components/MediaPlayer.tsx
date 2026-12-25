@@ -289,6 +289,7 @@ export const MediaPlayer: React.FC<MediaPlayerProps> = ({
         socket,
         shouldPlay: currentMedia.state === 'playing',
         targetTimestamp: currentMedia.timestamp,
+        receivedAt: currentMedia.receivedAt,
     });
 
     const {

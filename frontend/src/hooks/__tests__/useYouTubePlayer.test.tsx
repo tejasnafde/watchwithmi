@@ -185,3 +185,80 @@ describe("useYouTubePlayer - UNSTARTED buffering timeout (bug #3)", () => {
         expect(latest!.buffering).toBe(true);
     });
 });
+
+// ---------------------------------------------------------------------------
+// Following the room
+// ---------------------------------------------------------------------------
+
+describe("useYouTubePlayer - following the room", () => {
+    async function mount(initial: { isHost: boolean; shouldPlay: boolean; targetTimestamp: number; receivedAt: number }) {
+        const { useYouTubePlayer } = await import("@/hooks/useYouTubePlayer");
+        const socket = { emit: vi.fn() };
+        function Harness(p: typeof initial) {
+            const v = useYouTubePlayer({ videoUrl: "dQw4w9WgXcQ", socket: socket as any, ...p });
+            return <div ref={v.playerContainerRef} />;
+        }
+        const view = render(<Harness {...initial} />);
+        await flushPlayerInit();
+        const player = sharedState.latestPlayer!;
+        act(() => player.onReady!({ target: player }));
+        const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+        await wait(1500);
+        player.seekTo.mockClear();
+        return { player, socket, wait, update: (p: typeof initial) => view.rerender(<Harness {...p} />) };
+    }
+
+    it("keeps the same player across play, pause and seek", async () => {
+        const { player, update, wait } = await mount({ isHost: false, shouldPlay: false, targetTimestamp: 0, receivedAt: Date.now() });
+        update({ isHost: false, shouldPlay: true, targetTimestamp: 5, receivedAt: Date.now() });
+        await wait(1500);
+        update({ isHost: false, shouldPlay: false, targetTimestamp: 50, receivedAt: Date.now() });
+        await wait(1500);
+        expect(sharedState.latestPlayer).toBe(player);
+        expect(player.destroy).not.toHaveBeenCalled();
+    });
+
+    it("does not rewind a viewer whose player resumes after buffering", async () => {
+        const { player, wait } = await mount({ isHost: false, shouldPlay: true, targetTimestamp: 10, receivedAt: Date.now() - 60_000 });
+        player.getPlayerState.mockReturnValue(1);
+        player.getCurrentTime.mockReturnValue(71.5);
+        act(() => player.onStateChange!({ target: player, data: 3 }));
+        act(() => player.onStateChange!({ target: player, data: 1 }));
+        await wait(200);
+        expect(player.seekTo).not.toHaveBeenCalled();
+    });
+
+    it("applies a pause that arrived while the viewer was buffering", async () => {
+        const { player, update, wait } = await mount({ isHost: false, shouldPlay: true, targetTimestamp: 10, receivedAt: Date.now() });
+        act(() => player.onStateChange!({ target: player, data: 1 }));
+        player.getPlayerState.mockReturnValue(3);
+        act(() => player.onStateChange!({ target: player, data: 3 }));
+        update({ isHost: false, shouldPlay: false, targetTimestamp: 12, receivedAt: Date.now() });
+        await wait(500);
+        player.pauseVideo.mockClear();
+        player.getPlayerState.mockReturnValue(1);
+        act(() => player.onStateChange!({ target: player, data: 1 }));
+        await wait(200);
+        expect(player.pauseVideo).toHaveBeenCalled();
+    });
+
+    it("moves someone with control when another controller seeks", async () => {
+        const { player, update, wait } = await mount({ isHost: true, shouldPlay: true, targetTimestamp: 10, receivedAt: Date.now() });
+        player.getPlayerState.mockReturnValue(1);
+        player.getCurrentTime.mockReturnValue(12);
+        update({ isHost: true, shouldPlay: true, targetTimestamp: 300, receivedAt: Date.now() });
+        await wait(200);
+        expect(player.seekTo).toHaveBeenCalledWith(expect.closeTo(300, 0), true);
+    });
+
+    it("does not undo a local pause by someone with control", async () => {
+        const { player, socket, wait } = await mount({ isHost: true, shouldPlay: true, targetTimestamp: 10, receivedAt: Date.now() });
+        act(() => player.onStateChange!({ target: player, data: 1 }));
+        player.playVideo.mockClear();
+        player.getPlayerState.mockReturnValue(2);
+        act(() => player.onStateChange!({ target: player, data: 2 }));
+        await wait(1500);
+        expect(socket.emit).toHaveBeenLastCalledWith("media_control", expect.objectContaining({ action: "pause" }));
+        expect(player.playVideo).not.toHaveBeenCalled();
+    });
+});
