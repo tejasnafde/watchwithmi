@@ -5,12 +5,18 @@ Room models and data structures for WatchWithMi.
 import logging
 import time
 from datetime import datetime
-from typing import Dict, Optional, List
+from typing import Dict, Optional, List, Set
 from dataclasses import dataclass, asdict, field
 import random
 import string
 
 logger = logging.getLogger("watchwithmi.models.room")
+
+# Firestore caps a document at 1 MiB, so only recent chat is saved.
+SAVED_CHAT_MESSAGES = 200
+# A room saves at least once a minute while anyone is in it. If the last save is
+# older than this, nobody was watching, so playback did not move on.
+SAVED_PLAYBACK_MAX_GAP_SECONDS = 180
 
 @dataclass
 class MediaState:
@@ -115,6 +121,9 @@ class Room:
         # client_id -> sid. Private to each browser tab: whoever holds it can
         # resume that seat, so never put it in to_dict() or a broadcast.
         self.client_ids: Dict[str, str] = {}
+        # Roles from a saved room, waiting for their owners to come back.
+        self.saved_host: Optional[str] = None
+        self.saved_control: Set[str] = set()
         self.media = MediaState()
         self.chat: List[ChatMessage] = []
         self.queue: List[QueueItem] = []
@@ -160,6 +169,52 @@ class Room:
         except Exception as e:
             logger.error(f"Failed to add user {user_name} to room {self.room_code}: {e}")
             return False
+
+    def snapshot(self) -> dict:
+        """Everything needed to rebuild the room after a restart. Holds
+        client_ids, so it goes to the room store and never to a browser."""
+        by_sid = {sid: client for client, sid in self.client_ids.items()}
+        control = {by_sid[sid] for sid, u in self.users.items() if u.can_control and sid in by_sid}
+        return {
+            'media': asdict(self.media),
+            'chat': [msg.to_dict() for msg in self.chat[-SAVED_CHAT_MESSAGES:]],
+            'queue': [item.to_dict() for item in self.queue],
+            'created_at': self.created_at,
+            'analytics_activated': self.analytics_activated,
+            'analytics_playback': self.analytics_playback,
+            'host': self.saved_host or by_sid.get(self.host_id),
+            'control': sorted(control | self.saved_control),
+        }
+
+    @classmethod
+    def restore(cls, room_code: str, data: dict) -> "Room":
+        """Rebuild a saved room. It starts empty; people rejoin into it."""
+        room = cls(room_code)
+        room.media = MediaState(**data['media'])
+        if room.media.state == 'playing' and time.time() - data['saved_at'] > SAVED_PLAYBACK_MAX_GAP_SECONDS:
+            room.media.timestamp += max(0.0, data['saved_at'] - room.media.updated_at_ts)
+            room.media.state = 'paused'
+        room.chat = [ChatMessage(**msg) for msg in data['chat']]
+        room.queue = [QueueItem(**item) for item in data['queue']]
+        room.created_at = data['created_at']
+        room.analytics_activated = data['analytics_activated']
+        room.analytics_playback = data['analytics_playback']
+        room.saved_host = data['host']
+        room.saved_control = set(data['control'])
+        return room
+
+    def claim_saved_role(self, client_id: str, user_id: str) -> None:
+        """Give someone back the role they had before a restart. Until the host
+        returns, whoever came back first is standing in."""
+        if client_id in self.saved_control:
+            self.saved_control.discard(client_id)
+            self.users[user_id].can_control = True
+        if client_id == self.saved_host:
+            self.saved_host = None
+            if self.host_id in self.users:
+                self.users[self.host_id].is_host = False
+            self.host_id = user_id
+            self.users[user_id].is_host = self.users[user_id].can_control = True
 
     def resume_user(self, client_id: str, new_id: str) -> Optional[str]:
         """Move a returning client's seat (host role, control) to its new

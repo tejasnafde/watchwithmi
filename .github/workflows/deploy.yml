@@ -70,7 +70,8 @@ jobs:
             --source . --project "$PROJECT" --region "$REGION" --allow-unauthenticated \
             --min-instances=0 --max-instances=1 --session-affinity \
             --timeout=3600 --cpu=1 --memory=512Mi \
-            --set-env-vars="ENV=production,DEBUG=false,ENABLE_MEDIA_BRIDGE=false,CORS_ALLOWED_ORIGINS=$PUBLIC_URL" \
+            --service-account="watchwithmi-api@$PROJECT.iam.gserviceaccount.com" \
+            --set-env-vars="ENV=production,DEBUG=false,ENABLE_MEDIA_BRIDGE=false,ROOM_STORE_PROJECT=$PROJECT,CORS_ALLOWED_ORIGINS=$PUBLIC_URL" \
             --set-secrets="WATCHWITHMI_CONFIG=watchwithmi-config:latest" \
             --quiet
 
@@ -101,12 +102,15 @@ jobs:
             --substitutions=_BACKEND_URL="$PUBLIC_URL",_TAG="${GITHUB_SHA::7}" \
             --region "$REGION" . --quiet
 
+      # This account has no roles on purpose: the web server calls no Google API,
+      # so a hole in Next.js must not reach the rest of the project.
       - name: Deploy web
         run: |
           gcloud run deploy watchwithmi-web \
             --project "$PROJECT" \
             --image "asia-south1-docker.pkg.dev/teejayproject/cloud-run-source-deploy/watchwithmi-web:${GITHUB_SHA::7}" \
             --region "$REGION" --allow-unauthenticated \
+            --service-account="watchwithmi-web@$PROJECT.iam.gserviceaccount.com" \
             --min-instances=0 --max-instances=2 --port=8080 --quiet
 
       - name: Smoke test

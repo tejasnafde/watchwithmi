@@ -43,6 +43,9 @@ out of date and says so at the top. The things worth knowing here:
   same room code in different processes with no error and nothing in the logs.
   `--workers 1` in the Dockerfile only covers one instance. Raising the cap needs
   the Redis adapter sketched in `readmes/DEPLOYMENT.md`.
+- **Each service runs as its own account:** `watchwithmi-web@` has no roles and
+  `watchwithmi-api@` has only Firestore access and its own secret. Do not go back
+  to the default compute account: it is Editor on the whole project.
 - `--min-instances=0` is safe: an open WebSocket is an in-flight request, so an
   instance stays warm while anyone is connected and scales to zero only once
   rooms are empty.
@@ -73,9 +76,9 @@ as "still buffering" and retries five times with backoff, so 503 would make the
 UI spin against a feature that is off by design. `tests/test_search_diagnostics.py`
 asserts this.
 
-`libtorrent` is not installed. It has no manylinux wheel for every platform, so
-pip falls back to building against Boost and fails late in the image build, which
-looks like "torrent doesn't work" rather than a deploy failure.
+`libtorrent` is not installed. 2.0.11 does have Linux wheels for Python 3.11
+(checked 2026-12-25); on a platform without one, pip builds against Boost and
+fails late in the image build.
 
 **It cannot be fixed by rehosting.** It needs inbound TCP+UDP on 6881-6891 for
 DHT and trackers, a writable disk sized for whole video files, and a process that
@@ -96,4 +99,8 @@ To work on it locally: `pip install libtorrent==2.0.11` and
   Data API key. `app/handlers/rate_limit.py` covers Socket.IO only, not REST.
 - WebRTC has STUN but no TURN (`frontend/src/hooks/useWebRTC.ts`), so peer video
   fails behind symmetric NAT regardless of hosting.
-- Any restart or scale-to-zero destroys every live room. There is no persistence.
+- Rooms are saved to Firestore (`app/services/room_store.py`, collection
+  `watchwithmi_rooms`, 24 h expiry) every few seconds when `ROOM_STORE_PROJECT`
+  is set, and come back when someone rejoins. During a deploy, open sockets can
+  stay on the old instance while new ones reach the new one, so a room can be
+  split until people refresh.

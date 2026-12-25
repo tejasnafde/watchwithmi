@@ -2,20 +2,28 @@
 Room management service for WatchWithMi.
 """
 
+import json
 import logging
 from typing import Dict, Optional, Tuple
 import time
 import uuid
 from ..models.room import Room, QueueItem, generate_room_code
+from .room_store import SAVED_ROOM_TTL_SECONDS, is_storable_code
 from ..config import MAX_USERS_PER_ROOM, ROOM_CODE_LENGTH
 
 logger = logging.getLogger("watchwithmi.services.room_manager")
 
+SAVE_HEARTBEAT_SECONDS = 60
+
 class RoomManager:
     """Manages all room operations and state."""
 
-    def __init__(self):
+    def __init__(self, store=None):
         self._rooms: Dict[str, Room] = {}
+        # Optional RoomStore. Without one, rooms live only in memory.
+        self._store = store
+        self._last_saved: Dict[str, Tuple[str, float]] = {}  # code -> (json, when)
+        self._closing: Dict[str, Dict] = {}  # emptied rooms not saved yet
         self._user_sessions: Dict[str, Dict] = {}
         logger.info("RoomManager initialized")
 
@@ -32,6 +40,7 @@ class RoomManager:
 
         room = Room(room_code)
         self._rooms[room_code] = room
+        self._closing.pop(room_code, None)
 
         logger.info(f"Created room {room_code} for host {host_name}")
         return room_code
@@ -72,6 +81,7 @@ class RoomManager:
         if success:
             if client_id:
                 room.client_ids[client_id] = user_id
+                room.claim_saved_role(client_id, user_id)
             self._user_sessions[user_id] = session
             logger.debug(f"User session updated for {user_id} in {room_code}")
 
@@ -82,6 +92,12 @@ class RoomManager:
         room = self.get_room(room_code)
         if not room:
             return None
+
+        if self._store and set(room.users) == {user_id}:
+            # Last one out. Save now, while we still know who was host, and
+            # stop playback: nobody is watching.
+            room.update_media(state='paused')
+            self._closing[room_code.upper()] = {**room.snapshot(), 'saved_at': time.time()}
 
         new_host_id = room.remove_user(user_id)
 
@@ -96,6 +112,63 @@ class RoomManager:
                 logger.info(f" Cleaned up empty room {room_code}")
 
         return new_host_id
+
+    async def load_room(self, room_code: str) -> Optional[Room]:
+        """Get a room from memory, or bring it back from the store."""
+        room_code = room_code.upper()
+        room = self.get_room(room_code)
+        if room or not self._store or not is_storable_code(room_code):
+            return room
+
+        data = self._closing.get(room_code)
+        if not data:
+            try:
+                data = await self._store.get(room_code)
+            except Exception as e:
+                logger.error(f"Could not load saved room {room_code}: {e}")
+                return self.get_room(room_code)
+
+        # Someone else may have loaded or created it while we waited.
+        room = self.get_room(room_code)
+        if room or not data or time.time() - data['saved_at'] > SAVED_ROOM_TTL_SECONDS:
+            return room
+
+        room = Room.restore(room_code, data)
+        self._rooms[room_code] = room
+        self._closing.pop(room_code, None)
+        logger.info(f"Restored saved room {room_code}")
+        return room
+
+    async def save_rooms(self) -> int:
+        """Save rooms that changed, plus a heartbeat for the rest. Returns how
+        many were written. A failed write is retried on the next call."""
+        if not self._store:
+            return 0
+
+        now = time.time()
+        pending = {code: room.snapshot() for code, room in self._rooms.items() if not room.is_empty}
+        pending.update(self._closing)
+        written = 0
+        for code, data in pending.items():
+            if not is_storable_code(code):
+                self._closing.pop(code, None)
+                continue
+            closing = code in self._closing
+            body = json.dumps(data, sort_keys=True)
+            last_body, last_time = self._last_saved.get(code, ("", 0.0))
+            if not closing and body == last_body and now - last_time < SAVE_HEARTBEAT_SECONDS:
+                continue
+            try:
+                await self._store.put(code, {'saved_at': now, **data})
+            except Exception as e:
+                logger.error(f"Could not save room {code}: {e}")
+                continue
+            written += 1
+            self._last_saved[code] = (body, now)
+            if closing and self._closing.get(code) is data:
+                del self._closing[code]
+                self._last_saved.pop(code, None)
+        return written
 
     def get_user_session(self, user_id: str) -> Optional[Dict]:
         """Get user session data."""

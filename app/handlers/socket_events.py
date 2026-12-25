@@ -354,8 +354,8 @@ class SocketEventHandler:
         user_name = html.escape(user_name)
 
         try:
-            # Check if room exists
-            room = self.room_manager.get_room(room_code)
+            # In memory, or saved before a restart
+            room = await self.room_manager.load_room(room_code)
             if not room:
                 await self.sio.emit('error', {'message': 'Room not found'}, room=sid)
                 return
