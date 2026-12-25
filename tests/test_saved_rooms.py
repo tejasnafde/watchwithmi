@@ -304,3 +304,18 @@ async def test_unreadable_room_does_not_lock_people_out(store):
     await handler.handle_create_room("n1", JOIN)
     assert rm.get_room("ABC123").host_id == "n1"
     assert await rm.save_rooms() == 1
+
+
+@pytest.mark.asyncio
+async def test_abandoned_create_does_not_hide_the_saved_room(store):
+    await _room(store).save_rooms()
+    rm = RoomManager(store)
+    handler, sio = _handler(rm)
+    sio.enter_room.side_effect = ValueError("sid is not connected")
+    with patch.object(store, "get", AsyncMock(side_effect=StoreUnavailable("down"))):
+        await handler.handle_create_room("gone", JOIN)
+    sio.enter_room.side_effect = None
+    await handler.handle_join_room("n1", JOIN)
+    assert rm.get_room("ABC123").media.url == "https://youtu.be/abc"
+    rm.send_message("n1", "saved again")
+    assert await rm.save_rooms() == 1

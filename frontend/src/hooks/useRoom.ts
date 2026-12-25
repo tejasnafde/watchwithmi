@@ -131,6 +131,7 @@ export const useRoom = (roomCode: string, userName: string) => {
 
     const handleRoomData = (data: any) => {
       console.log(' Successfully joined/created room:', data);
+      unavailableRetries = 0;
 
       // Update the actual room code (important for correct sharing)
       if (data.room_code) {

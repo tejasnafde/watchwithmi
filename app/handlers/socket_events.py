@@ -329,6 +329,7 @@ class SocketEventHandler:
                 await self.sio.enter_room(sid, room_code)
             except Exception as e:
                 logger.error(f"Failed to enter Socket.IO room {room_code}: {e}")
+                self.room_manager.discard_if_empty(room_code)
                 await self.sio.emit('error', {'message': 'Failed to create room'}, room=sid)
                 return
 
